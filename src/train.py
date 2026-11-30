@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """
-retrain_v4.py — Retreino com pipeline v4: NEG_RATIO=1, sem SMOTE.
+src/train.py — Treino do BATATA (pipeline v4: NEG_RATIO=1, sem SMOTE).
+
+Uso (a partir da raiz do repositório):
+    BATATA_DATA_PATH=/caminho/para/potato_data python src/train.py
 
 Descoberta experimental (test_fwd_rev.py):
   NEG_RATIO=1 (1 negativo por positivo, classes já balanceadas) sem SMOTE
@@ -14,14 +17,15 @@ Descoberta experimental (test_fwd_rev.py):
 Pipeline v4:
   build_dataset → NEG_RATIO=1, sem SMOTE
   SelectKBest(f_classif, 100) → PCA(50) → StandardScaler → Classifier
-  Grid search: K=2..5 × 8 classifiers, 5-fold CV honesto
+  Grid search: K=2..6 × 9 classifiers, 5-fold CV (pré-processamento ajustado dentro de cada fold).
+  Atenção: o F1 do melhor modelo vem da mesma CV usada para escolhê-lo (sem nested CV),
+  então é uma estimativa otimista.
 """
 
-import glob, json, random, time, warnings
+import glob, json, os, random, sys, time, warnings
 import numpy as np
 import pandas as pd
 from pathlib import Path
-from collections import Counter
 from datetime import timedelta
 
 import joblib
@@ -42,28 +46,19 @@ from sklearn.calibration import CalibratedClassifierCV
 
 warnings.filterwarnings('ignore')
 
-BASE_PATH  = Path('/home/christian/Documentos/projeto_biotic_stress_potatoe/potato_data')
+from core import CONFIG_JSON, MODELS_DIR as MODEL_DIR, PATHOGENS, ROOT, kmers as count_kmers
+
+BASE_PATH  = Path(os.environ.get('BATATA_DATA_PATH', ROOT / 'data' / 'potato_data'))
 FASTA_PATH = BASE_PATH / 'Browse/Browse_sequence/lncRNA.fa'
 SIG_BASE   = BASE_PATH / 'Biotic stress/significant_results'
-MODEL_DIR  = Path('models/saved')
-PREP_DIR   = MODEL_DIR
-RESULT_DIR = Path('results/v4')
-
-for d in [MODEL_DIR, PREP_DIR, RESULT_DIR]:
-    d.mkdir(exist_ok=True)
+RESULT_DIR = ROOT / 'results' / 'v4'
+V1_REF_CSV = ROOT / 'grid_search_results' / 'melhores_modelos.csv'  # opcional: só para comparar com v1
 
 K_VALUES   = [2, 3, 4, 5, 6]
 N_SPLITS   = 5
 N_SEL      = 100
 N_PCA      = 50
 NEG_RATIO  = 1      # ← chave: 1:1 sem SMOTE
-
-PATHOGENS = [
-    'Alternaria solani', 'Globodera spp', 'Leptinotarsa decemlineata',
-    'Meloidogyne javanica', 'Pectobacterium carotovorum', 'Phytophthora infestans',
-    'Potato virus A', 'Potato virus Y', 'Ralstonia solanacearum',
-    'Spongospora subterranea', 'Streptomyces scabies', 'Synchytrium endobioticum',
-]
 
 # ─────────────────────────────────────────────────────────────────────────────
 # DADOS
@@ -95,13 +90,6 @@ def build_dataset(pathogen, all_lncrnas, seed=42):
 # ─────────────────────────────────────────────────────────────────────────────
 # FEATURES
 # ─────────────────────────────────────────────────────────────────────────────
-
-def count_kmers(seq, k):
-    kmers = [seq[i:i+k] for i in range(len(seq)-k+1)]
-    total = len(kmers)
-    if total == 0: return {}
-    c = Counter(kmers)
-    return {km: cnt/total for km, cnt in c.items()}
 
 def build_feature_matrix(sequences, k, kmer_dict=None):
     if kmer_dict is None:
@@ -163,21 +151,23 @@ def cv_evaluate(X, y, clf_name, n_splits=N_SPLITS):
     skf = StratifiedKFold(n_splits=actual, shuffle=True, random_state=42)
     f1_test_list  = []
     f1_train_list = []
+    n_failed      = 0
 
     for tr_idx, te_idx in skf.split(X, y):
         X_tr, X_te = X[tr_idx], X[te_idx]
         y_tr, y_te = y[tr_idx], y[te_idx]
         try:
             X_tr_f, X_te_f, *_ = fit_preprocess(X_tr, y_tr, X_te)
-        except: continue
-        clf = make_classifiers()[clf_name]
-        try:
+            clf = make_classifiers()[clf_name]
             clf.fit(X_tr_f, y_tr)
             f1_test_list.append(f1_score(y_te,  clf.predict(X_te_f),  zero_division=0))
             f1_train_list.append(f1_score(y_tr, clf.predict(X_tr_f), zero_division=0))
-        except: continue
+        except Exception as e:
+            n_failed += 1
+            print(f'    ⚠ {clf_name}: fold falhou ({type(e).__name__}: {e})')
 
-    if not f1_test_list: return None
+    # um modelo que falha em algum fold não é comparável aos demais (média sobre menos folds)
+    if n_failed or not f1_test_list: return None
     return (float(np.mean(f1_test_list)),  float(np.std(f1_test_list)),
             float(np.mean(f1_train_list)), float(np.std(f1_train_list)))
 
@@ -252,6 +242,11 @@ def retrain_full(pathogen, k, clf_name, all_lncrnas):
 
 def main():
     t0 = time.time()
+    if not FASTA_PATH.exists():
+        sys.exit(f'ERRO: FASTA não encontrado em {FASTA_PATH}\n'
+                 f'Defina BATATA_DATA_PATH=<pasta do PotatoBSLnc>.')
+    for d in [MODEL_DIR, RESULT_DIR]:
+        d.mkdir(parents=True, exist_ok=True)
     print('=' * 80)
     print('  RETRAIN v4 — NEG_RATIO=1, sem SMOTE')
     print('  Pipeline: SelectKBest(100) → PCA(50) → StandardScaler → Classifier')
@@ -261,7 +256,8 @@ def main():
     all_lncrnas = load_all_lncrnas()
     print(f'  ✓ {len(all_lncrnas)} lncRNAs\n')
 
-    v1_ref = pd.read_csv('grid_search_results/melhores_modelos.csv').set_index('pathogen')['f1'].to_dict()
+    v1_ref = (pd.read_csv(V1_REF_CSV).set_index('pathogen')['f1'].to_dict()
+              if V1_REF_CSV.exists() else {})
 
     all_results  = []
     best_models  = []
@@ -283,8 +279,8 @@ def main():
             'f1_train':   best['f1_train'],
             'gap':        best['gap'],
             'n_pos':      best['n_pos'],
-            'f1_v1':      round(v1_ref.get(pathogen, 0), 4),
-            'delta_v1':   round(best['f1'] - v1_ref.get(pathogen, 0), 4),
+            'f1_v1':      round(v1_ref.get(pathogen, float('nan')), 4),
+            'delta_v1':   round(best['f1'] - v1_ref.get(pathogen, float('nan')), 4),
         })
         print()
 
@@ -316,7 +312,9 @@ def main():
         '_neg_ratio':       1,
         **config,
     }
-    with open('best_models_config.json', 'w') as f:
+    # Grava onde o app/CLI leem. Métricas extras (precision, ROC-AUC, MCC...) da config
+    # anterior não são mantidas, pois valem para os modelos antigos: recalcule-as se precisar.
+    with open(CONFIG_JSON, 'w', encoding='utf-8') as f:
         json.dump(full_config, f, indent=2, ensure_ascii=False)
 
     print('\n' + '=' * 80)
@@ -330,8 +328,8 @@ def main():
     print(f'  Δ médio:     {df_best["delta_v1"].mean():+.4f}')
     print(f'  F1≥0.70:     {(df_best["f1"] >= 0.70).sum()}/12 patógenos')
     print(f'\n  Tempo total: {timedelta(seconds=int(time.time()-t0))}')
-    print('\n[✓] best_models_config.json atualizado para v4')
-    print('Próximo passo: python3 app_predicao.py')
+    print(f'\n[✓] {CONFIG_JSON} atualizado para v4')
+    print('Próximo passo: python app.py')
 
 if __name__ == '__main__':
     main()

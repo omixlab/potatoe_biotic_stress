@@ -65,7 +65,7 @@ BATATA was trained on the [PotatoBSLnc](https://www.sdklab-biophysics-dzu.net/Po
 - **Positive class:** lncRNAs with log₂FC > 1 (up-regulated ≥ 2-fold) in the differential expression analysis for each pathogen
 - **Negative class:** lncRNAs absent from that pathogen's differential expression table, randomly sampled (1:1 ratio with positives)
 
-The raw data is **not included** in this repository. Set the environment variable `BATATA_DATA_PATH` to point to your local copy of the PotatoBSLnc dataset before running the application or retraining.
+The raw data is **not included** in this repository. Set the environment variable `BATATA_DATA_PATH` to point to your local copy of the PotatoBSLnc dataset before running the application or retraining (default: `data/potato_data/`, which is git-ignored).
 
 ### Sample sequences
 
@@ -88,6 +88,12 @@ python app.py
 
 Then open **http://localhost:5000** in your browser.
 
+For a production server, models load at import time, so any WSGI server works:
+
+```bash
+gunicorn -w 2 -b 0.0.0.0:5000 app:app
+```
+
 Alternatively, use the run script:
 
 ```bash
@@ -106,7 +112,7 @@ using the same models and preprocessing as the web app:
 # a FASTA file -> table of probabilities on stdout
 python predict_cli.py sequences.fa
 
-# save to CSV, show only each sequence's most likely pathogen
+# save to CSV, show only each sequence's highest-scoring pathogen
 python predict_cli.py sequences.fa -o results.csv --top
 
 # a single raw sequence
@@ -155,7 +161,9 @@ BATATA-ML/
 │   ├── saved/              # Trained .pkl files (60 files: 5 per pathogen)
 │   └── best_models_config.json  # Best K, classifier and all CV metrics
 │
+├── predict_cli.py          # Command-line interface (batch scoring)
 ├── src/
+│   ├── core.py             # Shared k-mer features, validation, model loading (app, CLI, training)
 │   └── train.py            # Full training pipeline (grid search, save models)
 │
 ├── results/
